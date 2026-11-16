@@ -28,8 +28,9 @@ def arithmetic_intensity(m, k, n):
 
     Problem 8(a): count the operations, count the bytes (each matrix read or written once), and return the ratio.
     """
-    return None   # replace this line with your formula
-
+    operations = 2 * m * k * n 
+    bytes_moved = 2 * ((m * k) + (k * n) + (m * n))
+    return (operations/bytes_moved)
 
 def strided_prediction(stride, stride1_tbps):
     """Useful TB/s that your sector counts predict for a stride, if memory moves bytes as fast as the stride-1 run did.
@@ -37,7 +38,12 @@ def strided_prediction(stride, stride1_tbps):
     Problem 9(a)(i): each thread copies one float (4 bytes read, 4 written, 8 useful bytes). Count the bytes memory
     really moves per float at this stride, from your Problem 4 answers, and scale stride1_tbps by the ratio.
     """
-    return None   # replace this line with your formula
+    useful_bytes_per_float = 8                   # 4 B read + 4 B written
+    read_bytes_per_float = min(32, 4 * stride)   # 4, 8, 16, 32, 32, 32 B/float from sector counts
+    write_bytes_per_float = 4                    # dst[i] is always coalesced
+    moved_bytes_per_float = read_bytes_per_float + write_bytes_per_float
+    efficiency = useful_bytes_per_float / moved_bytes_per_float
+    return stride1_tbps * efficiency
 
 
 def load(name):

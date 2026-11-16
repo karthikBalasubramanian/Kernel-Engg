@@ -306,8 +306,10 @@ def memory_gpu():
         launch()
         assert torch.equal(dst, src[::s][:STRIDED_N]), f"stride {s}: wrong result"
         t = time_us(launch)
-        strided.append({"stride": s, "us": t, "useful_TBps": 8 * STRIDED_N / t / 1e6})
-        print(f"  stride {s:3d}   {t:8.1f} us   useful {8 * STRIDED_N / t / 1e6:5.2f} TB/s")
+        moved_per_float = 4 + min(32, 4 * s)
+        strided.append({"stride": s, "us": t, "useful_TBps": 8 * STRIDED_N / t / 1e6,
+                        "total_TBps": moved_per_float * STRIDED_N / t / 1e6})
+        print(f"  stride {s:3d}   {t:8.1f} us   useful {8 * STRIDED_N / t / 1e6:5.2f} TB/s   total {moved_per_float * STRIDED_N / t / 1e6:5.2f} TB/s")
     del src, dst
 
     n_px = DOGS * 1024 * 768
@@ -341,9 +343,9 @@ def memory():
     save("memory", r)
     print(header(r["facts"]))
     print(f"strided copy of {r['strided_n']:,} floats: dst[i] = src[i * stride]")
-    print(f"  {'stride':>6}   {'time (us)':>9}   {'useful TB/s':>11}")
+    print(f"  {'stride':>6}   {'time (us)':>9}   {'useful TB/s':>11}   {'total TB/s':>10}")
     for row in r["strided"]:
-        print(f"  {row['stride']:6d}   {row['us']:9.1f}   {row['useful_TBps']:11.2f}")
+        print(f"  {row['stride']:6d}   {row['us']:9.1f}   {row['useful_TBps']:11.2f}   {row['total_TBps']:10.2f}")
     print(f"grayscale of {r['gray_pixels']:,} pixels (64 dogs): 4 bytes in, 1 byte out per pixel")
     print(f"  {'VEC':>3} {'ILP':>3} {'block':>5}  {'bytes/thread':>12}   {'time (us)':>9}   {'TB/s':>5}")
     for row in r["gray"]:
@@ -530,6 +532,63 @@ def rope():
         print(f"  S = {row['S']:6d}   pairs {row['pairs']}   {row['order']:<11}   {row['us']:8.1f}")
     print("max |error| against an fp32 reference at S = 4096: "
           + ", ".join(f"{n} {e:.4f}" for n, e in r["errors_at_4096"].items()))
+
+
+# =========================================================== Problem 11: strided gap experiment (HBM rows vs on-chip)
+@app.function(gpu=GPU, image=image, timeout=900)
+def gap_gpu():
+    facts = gpu_facts()
+    print(f"{facts['gpu']}, run {facts['run_id']}")
+    k = compile_kernel(STRIDED_COPY, "strided_copy")
+
+    # Part A: HBM-cold sweep up to stride = 128 (4M floats -> up to 2 GiB src, always in HBM)
+    n_hbm = 1 << 22
+    src = torch.randn(n_hbm * 128, dtype=torch.float32, device="cuda")
+    dst = torch.empty(n_hbm, dtype=torch.float32, device="cuda")
+    s_, d_ = as_cupy(src), as_cupy(dst)
+    hbm_rows = []
+    for s in (1, 8, 16, 32, 64, 128):
+        launch = lambda: k(((n_hbm + 255) // 256,), (256,), (s_, d_, cp.int64(n_hbm), cp.int32(s)))
+        t = time_us(launch)
+        moved = 4 + min(32, 4 * s)
+        u_tbps = 8 * n_hbm / t / 1e6
+        tot_tbps = moved * n_hbm / t / 1e6
+        hbm_rows.append({"stride": s, "us": t, "useful_TBps": u_tbps, "total_TBps": tot_tbps})
+        print(f"  HBM cold  stride {s:3d}   {t:7.1f} us   useful {u_tbps:5.2f} TB/s   total {tot_tbps:5.2f} TB/s")
+    del src, dst
+
+    # Part B: L2-warm vs L2-cold at stride = 8 vs 32 (256K floats -> src+dst <= 33 MiB < 50 MiB L2)
+    n_l2 = 1 << 18
+    l2_rows = []
+    for s in (8, 32):
+        src_s = torch.randn(n_l2 * s, dtype=torch.float32, device="cuda")
+        dst_s = torch.empty(n_l2, dtype=torch.float32, device="cuda")
+        ss_, ds_ = as_cupy(src_s), as_cupy(dst_s)
+        launch = lambda: k(((n_l2 + 255) // 256,), (256,), (ss_, ds_, cp.int64(n_l2), cp.int32(s)))
+        warm = burst_us(launch, n=40)
+        cold = time_us(launch)
+        l2_rows.append({"stride": s, "warm_us": warm, "cold_us": cold,
+                        "warm_useful_TBps": 8 * n_l2 / warm / 1e6,
+                        "cold_useful_TBps": 8 * n_l2 / cold / 1e6})
+        print(f"  L2-fit    stride {s:3d}   warm {warm:6.2f} us ({8*n_l2/warm/1e6:4.2f} TB/s)"
+              f"   cold {cold:6.2f} us ({8*n_l2/cold/1e6:4.2f} TB/s)")
+        del src_s, dst_s
+    return {"facts": facts, "hbm": hbm_rows, "l2": l2_rows}
+
+
+@app.local_entrypoint()
+def gap():
+    r = gap_gpu.remote()
+    save("gap", r)
+    print(header(r["facts"]))
+    print("HBM cold sweep (n = 4,194,304 floats):")
+    print(f"  {'stride':>6}   {'time (us)':>9}   {'useful TB/s':>11}   {'total TB/s':>10}")
+    for row in r["hbm"]:
+        print(f"  {row['stride']:6d}   {row['us']:9.1f}   {row['useful_TBps']:11.2f}   {row['total_TBps']:10.2f}")
+    print("L2-fit comparison (n = 262,144 floats; src+dst <= 33 MiB < 50 MiB L2):")
+    for row in r["l2"]:
+        print(f"  stride {row['stride']:2d}: warm {row['warm_us']:6.2f} us ({row['warm_useful_TBps']:.2f} TB/s)"
+              f" | cold {row['cold_us']:6.2f} us ({row['cold_useful_TBps']:.2f} TB/s)")
 
 
 # ======================================================================================== helpers (on your laptop)
