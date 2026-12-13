@@ -85,10 +85,12 @@ def line_knob(recs, app, out, name, series, xlabel, xvals, title):
         ax.set_xlabel(xlabel)
         ax.grid(alpha=0.3)
     axes[0].set_ylabel("time ÷ fastest in this figure")
-    axes[0].legend(frameon=False, fontsize=8)
-    fig.suptitle(title)
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, 0.93), ncol=len(series),
+               frameon=True, facecolor="white", edgecolor="#D0CFC8", fontsize=9, handlelength=3.0)
+    fig.suptitle(title, y=0.99)
     stamp(fig, app)
-    fig.tight_layout()
+    fig.tight_layout(rect=[0, 0.02, 1, 0.87])
     fig.savefig(out / f"{name}.png", dpi=160)
 
 
