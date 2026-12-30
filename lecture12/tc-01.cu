@@ -13,7 +13,7 @@ const int K = 16;
 __global__ void wmmaSingleWarpKernel(const half* a, const half* b, float* c) {
     // 1. Declare WMMA fragments (registers dedicated to Tensor Core operations)
     wmma::fragment<wmma::matrix_a, M, N, K, half, wmma::row_major> fragmentA;
-    wmma::fragment<wmma::matrix_b, M, N, K, half, wmma::col_major> fragmentB;
+    wmma::fragment<wmma::matrix_b, M, N, K, half, wmma::row_major> fragmentB;
     wmma::fragment<wmma::accumulator, M, N, K, float> fragmentC;
 
     // 2. Initialize the accumulator fragment to 0
@@ -22,7 +22,7 @@ __global__ void wmmaSingleWarpKernel(const half* a, const half* b, float* c) {
     // 3. Load data from global memory into the fragments
     // The last argument is the leading dimension (stride) of the matrix
     wmma::load_matrix_sync(fragmentA, a, K);
-    wmma::load_matrix_sync(fragmentB, b, K);
+    wmma::load_matrix_sync(fragmentB, b, N);
 
     // 4. Perform the matrix multiply-accumulate (D = A * B + C)
     wmma::mma_sync(fragmentC, fragmentA, fragmentB, fragmentC);
@@ -36,13 +36,13 @@ int main() {
     float* hostMatC;
     half *deviceMatA, *deviceMatB;
     float* deviceMatC;
-    initializeMatrix<half>(hostMatA, deviceMatA, M, K, __float2half(2.0f));
-    initializeMatrix<half>(hostMatB, deviceMatB, K, N, __float2half(3.0f));
-    initializeMatrix<float>(hostMatC, deviceMatC, M, N, __float2half(0.0f));
+    initializeMatrix<half>(hostMatA, deviceMatA, M, K, __float2half(2.0f)); // 16 X 16
+    initializeMatrix<half>(hostMatB, deviceMatB, K, N, __float2half(3.0f)); // 16 x 16
+    initializeMatrix<float>(hostMatC, deviceMatC, M, N, 0.0f); // 16 x 16 
 
     // Launch configuration: 1 block, 32 threads (exactly 1 warp)
-    dim3 gridDim(1);
-    dim3 blockDim(32);
+    dim3 gridDim(1); // (1, 1, 1)
+    dim3 blockDim(32); // (32, 1, 1)
 
     wmmaSingleWarpKernel<<<gridDim, blockDim>>>(deviceMatA, deviceMatB, deviceMatC);
     cudaDeviceSynchronize();
